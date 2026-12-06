@@ -2,6 +2,7 @@ import { CsvError, parse } from 'csv-parse/sync';
 import { stringify } from 'csv-stringify/sync';
 
 import type { AttemptJobV1, CsvInputError } from '../attempt-contract';
+import { outputDelimiter } from '../attempt-contract';
 
 type CsvProcessingResult = { outcome: 'SUCCEEDED'; content: Uint8Array } | { outcome: 'FAILED'; error: CsvInputError };
 type FilterParameters = Extract<AttemptJobV1, { operation_code: 'filter' }>['parameters'];
@@ -23,6 +24,29 @@ function matchesFilter(value: number, parameters: FilterParameters): boolean {
   }
 }
 
+function requiredColumns(job: AttemptJobV1): string[] {
+  switch (job.operation_code) {
+    case 'validate':
+      return job.parameters.required_columns;
+    case 'filter':
+      return [job.parameters.column];
+    case 'transform':
+      return [job.parameters.source];
+    case 'export':
+      return [];
+  }
+}
+
+function encodeCsv(job: AttemptJobV1, records: string[][]): CsvProcessingResult {
+  const csv = stringify(records, {
+    delimiter: outputDelimiter(job),
+    record_delimiter: '\n',
+    quoted_empty: true,
+    quoted_match: /\r/,
+  });
+  return { outcome: 'SUCCEEDED', content: new TextEncoder().encode(csv) };
+}
+
 export function processCsv(job: AttemptJobV1, input: Uint8Array): CsvProcessingResult {
   let text: string;
   try {
@@ -33,7 +57,11 @@ export function processCsv(job: AttemptJobV1, input: Uint8Array): CsvProcessingR
 
   let records: string[][];
   try {
-    records = parse(text, { record_delimiter: ['\r\n', '\n'], skip_empty_lines: true });
+    records = parse(text, {
+      delimiter: job.input_delimiter ?? ',',
+      record_delimiter: ['\r\n', '\n'],
+      skip_empty_lines: true,
+    });
   } catch (error) {
     if (!(error instanceof CsvError)) {
       throw error;
@@ -46,8 +74,7 @@ export function processCsv(job: AttemptJobV1, input: Uint8Array): CsvProcessingR
     return invalidCsv('CSV must have a header with non-empty, unique column names');
   }
 
-  const requiredColumns = job.operation_code === 'validate' ? job.parameters.required_columns : [job.parameters.column];
-  const missingColumn = requiredColumns.find((column) => !header.includes(column));
+  const missingColumn = requiredColumns(job).find((column) => !header.includes(column));
   if (missingColumn !== undefined) {
     return {
       outcome: 'FAILED',
@@ -57,6 +84,19 @@ export function processCsv(job: AttemptJobV1, input: Uint8Array): CsvProcessingR
 
   if (job.operation_code === 'validate') {
     return { outcome: 'SUCCEEDED', content: input };
+  }
+  if (job.operation_code === 'export') {
+    return encodeCsv(job, records);
+  }
+  if (job.operation_code === 'transform') {
+    const { source, target } = job.parameters;
+    if (header.includes(target)) {
+      return {
+        outcome: 'FAILED',
+        error: { code: 'INPUT_COLUMN_CONFLICT', message: 'Target column already exists', column: target },
+      };
+    }
+    return encodeCsv(job, [header.map((column) => (column === source ? target : column)), ...rows]);
   }
 
   const columnIndex = header.indexOf(job.parameters.column);
@@ -80,6 +120,5 @@ export function processCsv(job: AttemptJobV1, input: Uint8Array): CsvProcessingR
     }
   }
 
-  const csv = stringify(output, { record_delimiter: '\n', quoted_empty: true, quoted_match: /\r/ });
-  return { outcome: 'SUCCEEDED', content: new TextEncoder().encode(csv) };
+  return encodeCsv(job, output);
 }

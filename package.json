@@ -12,6 +12,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "build": "tsc --project tsconfig.build.json",
+    "start:local": "node --env-file=.env.local dist/local-main.js",
     "test": "tsc --project tsconfig.test.json && node dist/tests/test/csv-attempt.test.mjs"
   },
   "devDependencies": {
