@@ -11,7 +11,8 @@
     "lint": "eslint . --max-warnings 0",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "build": "tsc --project tsconfig.build.json"
+    "build": "tsc --project tsconfig.build.json",
+    "test": "tsc --project tsconfig.test.json && node dist/tests/test/csv-attempt.test.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -22,5 +23,10 @@
     "prettier": "^3.9.10",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.72.1"
+  },
+  "dependencies": {
+    "csv-parse": "^6.2.1",
+    "csv-stringify": "^6.9.0",
+    "zod": "^4.6.7"
   }
 }
