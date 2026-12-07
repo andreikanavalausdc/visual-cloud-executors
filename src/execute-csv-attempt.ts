@@ -1,4 +1,4 @@
-import type { AttemptResultV1, UploadReferenceV1 } from './attempt-contract';
+import type { AttemptJobV1, AttemptResultV1, UploadReferenceV1 } from './attempt-contract';
 import { attemptJobV1Schema, uploadReferenceV1Schema } from './attempt-contract';
 import { processCsv } from './csv/process-csv';
 
@@ -7,10 +7,28 @@ export interface AttemptFiles {
   registerOutput(attemptId: string, content: Uint8Array): Promise<UploadReferenceV1>;
 }
 
-export async function executeCsvAttempt(payload: unknown, files: AttemptFiles): Promise<AttemptResultV1> {
+function processMeasuredCsv(
+  job: AttemptJobV1,
+  input: Uint8Array,
+  observeCpuUsage: (microseconds: number) => void,
+): ReturnType<typeof processCsv> {
+  const cpu = process.cpuUsage();
+  try {
+    return processCsv(job, input);
+  } finally {
+    const { user, system } = process.cpuUsage(cpu);
+    observeCpuUsage(user + system);
+  }
+}
+
+export async function executeCsvAttempt(
+  payload: unknown,
+  files: AttemptFiles,
+  observeCpuUsage?: (microseconds: number) => void,
+): Promise<AttemptResultV1> {
   const job = attemptJobV1Schema.parse(payload);
   const input = await files.readInput(job.input);
-  const result = processCsv(job, input);
+  const result = observeCpuUsage ? processMeasuredCsv(job, input, observeCpuUsage) : processCsv(job, input);
 
   if (result.outcome === 'FAILED') {
     return {

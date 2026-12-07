@@ -1,3 +1,5 @@
+import { performance } from 'node:perf_hooks';
+
 import {
   InvalidToken,
   SendTaskFailureCommand,
@@ -37,6 +39,7 @@ export async function executeAwsAttempt(
   settings: AwsAttemptEnvironment,
   environment: RuntimeEnvironment,
   payload: unknown,
+  providerRequestId?: string,
 ): Promise<void> {
   const { attempt_id: attemptId, task_token: taskToken } = attemptMessage.parse(payload);
   try {
@@ -50,12 +53,11 @@ export async function executeAwsAttempt(
     throw error;
   }
 
-  const response = await fetch(settings.RUNS_ORIGIN + '/internal/v1/attempts/' + attemptId + '/claim', {
+  const attemptUrl = settings.RUNS_ORIGIN + '/internal/v1/attempts/' + attemptId;
+  const headers = { Authorization: 'Bearer ' + settings.AWS_EXECUTOR_TOKEN, 'Content-Type': 'application/json' };
+  const response = await fetch(attemptUrl + '/claim', {
     method: 'POST',
-    headers: {
-      Authorization: 'Bearer ' + settings.AWS_EXECUTOR_TOKEN,
-      'Content-Type': 'application/json',
-    },
+    headers,
     body: JSON.stringify({ environment }),
     signal: AbortSignal.timeout(4000),
     redirect: 'error',
@@ -68,6 +70,10 @@ export async function executeAwsAttempt(
     throw new Error('AWS attempt claim failed');
   }
 
+  const observation: { processingMs?: number; actualCpuMicroseconds?: number } = {};
+  console.info(
+    JSON.stringify({ event: 'attempt_claimed', attempt_id: attemptId, environment, request_id: providerRequestId }),
+  );
   // A claim is consumed once. If output registration committed before an error, Runs can recover it from Uploads.
   const result = await (async () => {
     try {
@@ -75,22 +81,50 @@ export async function executeAwsAttempt(
       if (job.attempt_id !== attemptId) {
         throw new Error('Unexpected claimed attempt');
       }
-      return await executeWithUploads(settings, ownerId, job);
+      const started = performance.now();
+      try {
+        return await executeWithUploads(settings, ownerId, job, (microseconds) => {
+          observation.actualCpuMicroseconds = microseconds;
+        });
+      } finally {
+        observation.processingMs = Math.ceil(performance.now() - started);
+      }
     } catch {
       return null;
     }
   })();
 
+  const telemetry = new AbortController();
   try {
     const options = { abortSignal: AbortSignal.timeout(4500) };
-    if (result) {
-      await stepFunctions.send(new SendTaskSuccessCommand({ taskToken, output: JSON.stringify(result) }), options);
-    } else {
-      await stepFunctions.send(new SendTaskFailureCommand({ taskToken, error: 'ExecutorFailed' }), options);
+    const confirmation = result
+      ? stepFunctions.send(new SendTaskSuccessCommand({ taskToken, output: JSON.stringify(result) }), options)
+      : stepFunctions.send(new SendTaskFailureCommand({ taskToken, error: 'ExecutorFailed' }), options);
+    if (observation.processingMs !== undefined) {
+      const measurement = {
+        contract_version: 1,
+        environment,
+        processing_ms: observation.processingMs,
+        actual_cpu_microseconds: observation.actualCpuMicroseconds,
+      };
+      // The structured log keeps the observation available after an interrupted HTTP send.
+      console.info(JSON.stringify({ event: 'attempt_measurement', attempt_id: attemptId, measurement }));
+      void fetch(attemptUrl + '/measurements', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(measurement),
+        signal: AbortSignal.any([telemetry.signal, AbortSignal.timeout(2000)]),
+        redirect: 'error',
+      })
+        .then((receipt) => receipt.body?.cancel())
+        .catch(() => undefined);
     }
+    await confirmation;
   } catch (error) {
     if (!isClosedTask(error)) {
       throw error;
     }
+  } finally {
+    telemetry.abort();
   }
 }

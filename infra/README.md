@@ -65,7 +65,8 @@ Runs secret. The backend IAM role needs `states:StartExecution` on that ARN and 
 on the `ExecutionArnPattern` stack output. Use the AWS SDK credential chain on the Runs host.
 Before taking traffic, build and run the migration and profile command from the backend repository. The
 profile records 512 MiB for Lambda, 256 CPU units and 512 MiB for the Worker, and 1024 CPU units and 2048 MiB
-for the one-off Fargate task. Forecast amounts still use the synthetic rates from BE-07.
+for the one-off Fargate task. Forecasts use the synthetic rates from BE-07. The activated tariff model
+also specifies Worker idle accounting for completed runs.
 
 ```bash
 npm ci
@@ -83,6 +84,24 @@ aws stepfunctions describe-state-machine --state-machine-arn "$AWS_STATE_MACHINE
 aws stepfunctions validate-state-machine-definition --type STANDARD \
   --definition file://attempts.rendered.json --query result --output text
 ```
+
+## Measurement collection
+
+The Runs proxy forwards `POST /internal/v1/attempts/:id/measurements` using the existing executor bearer token.
+Executors send processing duration and CPU observations after a claimed attempt and keep a structured
+`attempt_measurement` log entry for recovery. The Step Functions callback and the measurement request run
+concurrently. The executor cancels a measurement request still in flight when the callback settles,
+so a slow Runs endpoint cannot delay callback delivery or executor exit.
+Use the [Runs importer](../../visual-cloud-backend/README.md#measurements-and-modeled-cost) to fill gaps or record
+provider fields.
+
+- Lambda logs `attempt_claimed` with the attempt UUID and Lambda request ID. Use the same invocation's
+  CloudWatch REPORT for billed duration. Import peak memory only when the observation can be attributed to the
+  attempt. [Lambda REPORT fields](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-cloudwatchlogs-view.html)
+- Fargate logs `attempt_claimed` in the associated ECS task's stream. Collect duration from image pull start through
+  task termination and use the Linux Fargate billing interval, rounded up to seconds with a one-minute minimum.
+  Leave the field missing if either boundary is unavailable. [Fargate pricing](https://aws.amazon.com/fargate/pricing/)
+- For Worker, collect provisioned time across the replicas of the dedicated pool before closing a window in Runs.
 
 ## Acceptance in a test stack
 
