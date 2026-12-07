@@ -1,0 +1,86 @@
+{
+  "Comment": "Dispatch one persisted CSV attempt to its selected AWS environment",
+  "StartAt": "RouteAttempt",
+  "TimeoutSeconds": 420,
+  "States": {
+    "RouteAttempt": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.environment", "StringEquals": "LAMBDA", "Next": "InvokeLambda" },
+        { "Variable": "$.environment", "StringEquals": "WORKER", "Next": "EnqueueWorker" },
+        { "Variable": "$.environment", "StringEquals": "FARGATE", "Next": "RunFargateTask" }
+      ],
+      "Default": "RejectEnvironment"
+    },
+    "InvokeLambda": {
+      "Type": "Task",
+      "Resource": "arn:${Partition}:states:::lambda:invoke.waitForTaskToken",
+      "Parameters": {
+        "FunctionName": "${LambdaArn}",
+        "Payload": { "attempt_id.$": "$.attempt_id", "task_token.$": "$$.Task.Token" }
+      },
+      "TimeoutSeconds": 90,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": null, "Next": "FailAttempt" }],
+      "End": true
+    },
+    "EnqueueWorker": {
+      "Type": "Task",
+      "Resource": "arn:${Partition}:states:::sqs:sendMessage.waitForTaskToken",
+      "Parameters": {
+        "QueueUrl": "${QueueUrl}",
+        "MessageBody": { "attempt_id.$": "$.attempt_id", "task_token.$": "$$.Task.Token" }
+      },
+      "TimeoutSeconds": 120,
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": null, "Next": "FailAttempt" }],
+      "End": true
+    },
+    "RunFargateTask": {
+      "Type": "Task",
+      "Resource": "arn:${Partition}:states:::ecs:runTask.waitForTaskToken",
+      "Parameters": {
+        "Cluster": "${ClusterArn}",
+        "TaskDefinition": "${FargateTaskArn}",
+        "LaunchType": "FARGATE",
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "AssignPublicIp": "DISABLED",
+            "Subnets.$": "States.StringSplit('${SubnetIds}', ',')",
+            "SecurityGroups": ["${SecurityGroupId}"]
+          }
+        },
+        "Overrides": {
+          "ContainerOverrides": [
+            {
+              "Name": "executor",
+              "Command.$": "States.Array('dist/aws/fargate-main.js', $.attempt_id, $$.Task.Token)"
+            }
+          ]
+        }
+      },
+      "TimeoutSeconds": 300,
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "ResultPath": null, "Next": "FailAttempt" }],
+      "End": true
+    },
+    "RejectEnvironment": {
+      "Type": "Fail",
+      "Error": "UnsupportedEnvironment"
+    },
+    "FailAttempt": {
+      "Type": "Fail",
+      "Error": "ExecutorEnvironmentFailed"
+    }
+  }
+}

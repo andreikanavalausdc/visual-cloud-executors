@@ -1,0 +1,290 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Visual Cloud CSV executors and Step Functions Standard
+Parameters:
+  ArtifactBucket:
+    Type: String
+  LambdaZipKey:
+    Type: String
+  DefinitionKey:
+    Type: String
+  ImageUri:
+    Type: String
+    Description: Digest-qualified linux/amd64 image URI
+    AllowedPattern: '.+@sha256:[a-f0-9]{64}'
+  ExecutorSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+  ExecutorSecurityGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  RunsOrigin:
+    Type: String
+    AllowedPattern: 'https://[^/]+'
+  UploadsOrigin:
+    Type: String
+    AllowedPattern: 'https://[^/]+'
+  AwsExecutorTokenSecret:
+    Type: String
+    Description: ARN of a Secrets Manager secret holding the Runs token as plain SecretString
+  UploadsTokenSecret:
+    Type: String
+    Description: ARN of a Secrets Manager secret holding the Uploads token as plain SecretString
+  WorkerDesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 1
+Resources:
+  WorkerDeadLetters:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 86400
+  WorkerQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      ReceiveMessageWaitTimeSeconds: 20
+      VisibilityTimeout: 75
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt WorkerDeadLetters.Arn
+        maxReceiveCount: 3
+
+  ExecutorCallbacks:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [states:SendTaskHeartbeat, states:SendTaskSuccess, states:SendTaskFailure]
+            Resource: '*'
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref ExecutorCallbacks
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+  LambdaLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-csv
+      RetentionInDays: 14
+  CsvLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-csv
+      Runtime: nodejs24.x
+      Handler: dist/aws/lambda-handler.handler
+      Role: !GetAtt LambdaRole.Arn
+      Architectures: [x86_64]
+      MemorySize: 512
+      Timeout: 60
+      LoggingConfig:
+        LogGroup: !Ref LambdaLogs
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref LambdaZipKey
+      Environment:
+        Variables:
+          RUNS_ORIGIN: !Ref RunsOrigin
+          UPLOADS_ORIGIN: !Ref UploadsOrigin
+          AWS_EXECUTOR_TOKEN: !Sub '{{resolve:secretsmanager:${AwsExecutorTokenSecret}:SecretString}}'
+          UPLOADS_INTERNAL_TOKEN: !Sub '{{resolve:secretsmanager:${UploadsTokenSecret}:SecretString}}'
+      VpcConfig:
+        SubnetIds: !Ref ExecutorSubnets
+        SecurityGroupIds: [!Ref ExecutorSecurityGroup]
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+  EcsLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  EcsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ReadExecutorSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: [!Ref AwsExecutorTokenSecret, !Ref UploadsTokenSecret]
+  FargateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [!Ref ExecutorCallbacks]
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [!Ref ExecutorCallbacks]
+      Policies:
+        - PolicyName: ConsumeWorkerQueue
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage]
+                Resource: !GetAtt WorkerQueue.Arn
+  FargateTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform: { CpuArchitecture: X86_64, OperatingSystemFamily: LINUX }
+      Cpu: '1024'
+      Memory: '2048'
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt FargateRole.Arn
+      ContainerDefinitions:
+        - Name: executor
+          Image: !Ref ImageUri
+          Essential: true
+          Command: [dist/aws/fargate-main.js]
+          Environment:
+            - { Name: RUNS_ORIGIN, Value: !Ref RunsOrigin }
+            - { Name: UPLOADS_ORIGIN, Value: !Ref UploadsOrigin }
+          Secrets:
+            - { Name: AWS_EXECUTOR_TOKEN, ValueFrom: !Ref AwsExecutorTokenSecret }
+            - { Name: UPLOADS_INTERNAL_TOKEN, ValueFrom: !Ref UploadsTokenSecret }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref EcsLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: fargate
+  WorkerTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform: { CpuArchitecture: X86_64, OperatingSystemFamily: LINUX }
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !GetAtt EcsExecutionRole.Arn
+      TaskRoleArn: !GetAtt WorkerRole.Arn
+      ContainerDefinitions:
+        - Name: executor
+          Image: !Ref ImageUri
+          Essential: true
+          Command: [dist/aws/worker-main.js]
+          StopTimeout: 90
+          Environment:
+            - { Name: RUNS_ORIGIN, Value: !Ref RunsOrigin }
+            - { Name: UPLOADS_ORIGIN, Value: !Ref UploadsOrigin }
+            - { Name: AWS_ATTEMPT_QUEUE_URL, Value: !Ref WorkerQueue }
+          Secrets:
+            - { Name: AWS_EXECUTOR_TOKEN, ValueFrom: !Ref AwsExecutorTokenSecret }
+            - { Name: UPLOADS_INTERNAL_TOKEN, ValueFrom: !Ref UploadsTokenSecret }
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref EcsLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+  WorkerService:
+    Type: AWS::ECS::Service
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      TaskDefinition: !Ref WorkerTask
+      DesiredCount: !Ref WorkerDesiredCount
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref ExecutorSubnets
+          SecurityGroups: [!Ref ExecutorSecurityGroup]
+
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${AWS::StackName}-attempts
+      Policies:
+        - PolicyName: StartSelectedExecutor
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt CsvLambda.Arn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt WorkerQueue.Arn
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Ref FargateTask
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt Cluster.Arn
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: [!GetAtt EcsExecutionRole.Arn, !GetAtt FargateRole.Arn]
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+  Attempts:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub ${AWS::StackName}-attempts
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt StateMachineRole.Arn
+      DefinitionS3Location:
+        Bucket: !Ref ArtifactBucket
+        Key: !Ref DefinitionKey
+      DefinitionSubstitutions:
+        Partition: !Ref AWS::Partition
+        LambdaArn: !GetAtt CsvLambda.Arn
+        QueueUrl: !Ref WorkerQueue
+        ClusterArn: !GetAtt Cluster.Arn
+        FargateTaskArn: !Ref FargateTask
+        SubnetIds: !Join [',', !Ref ExecutorSubnets]
+        SecurityGroupId: !Ref ExecutorSecurityGroup
+Outputs:
+  StateMachineArn:
+    Value: !Ref Attempts
+  ExecutionArnPattern:
+    Value: !Sub arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${AWS::StackName}-attempts:*
+  ClusterName:
+    Value: !Ref Cluster
+  WorkerServiceArn:
+    Value: !Ref WorkerService
+  LambdaName:
+    Value: !Ref CsvLambda

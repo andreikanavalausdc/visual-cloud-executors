@@ -2,6 +2,9 @@
 
 CSV processors for Visual Cloud Platform. This repository owns the shared processing code and its Worker, Lambda, and Fargate entry points.
 
+For Lambda, the persistent SQS Worker, and one-off Fargate tasks, use the
+[AWS deployment and acceptance runbook](infra/README.md). The AWS and local adapters use the same CSV operations.
+
 ## Local checks
 
 Use Node.js 24 or later. Run these commands from the repository root.

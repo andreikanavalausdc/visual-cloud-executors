@@ -8,6 +8,7 @@ type CsvProcessingResult = { outcome: 'SUCCEEDED'; content: Uint8Array } | { out
 type FilterParameters = Extract<AttemptJobV1, { operation_code: 'filter' }>['parameters'];
 
 const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const maxBatchSize = 16 * 1024;
 
 function invalidCsv(message: string): CsvProcessingResult {
   return { outcome: 'FAILED', error: { code: 'INPUT_CSV_INVALID', message } };
@@ -37,14 +38,18 @@ function requiredColumns(job: AttemptJobV1): string[] {
   }
 }
 
-function encodeCsv(job: AttemptJobV1, records: string[][]): CsvProcessingResult {
-  const csv = stringify(records, {
-    delimiter: outputDelimiter(job),
-    record_delimiter: '\n',
-    quoted_empty: true,
-    quoted_match: /\r/,
-  });
-  return { outcome: 'SUCCEEDED', content: new TextEncoder().encode(csv) };
+function checkHeader(job: AttemptJobV1, header: string[]): CsvInputError | null {
+  if (header.includes('') || new Set(header).size !== header.length) {
+    return { code: 'INPUT_CSV_INVALID', message: 'CSV must have a header with non-empty, unique column names' };
+  }
+  const missingColumn = requiredColumns(job).find((column) => !header.includes(column));
+  if (missingColumn !== undefined) {
+    return { code: 'INPUT_COLUMN_MISSING', message: 'Required column is missing', column: missingColumn };
+  }
+  if (job.operation_code === 'transform' && header.includes(job.parameters.target)) {
+    return { code: 'INPUT_COLUMN_CONFLICT', message: 'Target column already exists', column: job.parameters.target };
+  }
+  return null;
 }
 
 export function processCsv(job: AttemptJobV1, input: Uint8Array): CsvProcessingResult {
@@ -55,12 +60,78 @@ export function processCsv(job: AttemptJobV1, input: Uint8Array): CsvProcessingR
     return invalidCsv('CSV must be valid UTF-8');
   }
 
-  let records: string[][];
+  let recordNumber = 0;
+  let filterColumn = -1;
+  let failure: CsvInputError | null = null;
+  const chunks: Buffer[] = [];
+  const batch: string[][] = [];
+  let batchSize = 0;
+  const delimiter = outputDelimiter(job);
+
+  function flushBatch(): void {
+    if (batch.length === 0) {
+      return;
+    }
+    const csv = stringify(batch, { delimiter, record_delimiter: '\n', quoted_empty: true, quoted_match: /\r/ });
+    chunks.push(Buffer.from(csv));
+    batch.length = 0;
+    batchSize = 0;
+  }
+
+  function append(record: string[]): void {
+    batch.push(record);
+    batchSize += record.reduce((size, field) => size + field.length + 1, 1);
+    if (batchSize >= maxBatchSize) {
+      flushBatch();
+    }
+  }
+
   try {
-    records = parse(text, {
+    parse(text, {
       delimiter: job.input_delimiter ?? ',',
       record_delimiter: ['\r\n', '\n'],
       skip_empty_lines: true,
+      on_record: (record: string[]) => {
+        recordNumber++;
+        if (failure) {
+          // Keep parsing to detect structural errors anywhere in the input.
+          return null;
+        }
+        if (recordNumber === 1) {
+          failure = checkHeader(job, record);
+          if (!failure && job.operation_code !== 'validate') {
+            if (job.operation_code === 'filter') {
+              filterColumn = record.indexOf(job.parameters.column);
+            }
+            if (job.operation_code === 'transform') {
+              const { source, target } = job.parameters;
+              record = record.map((column) => (column === source ? target : column));
+            }
+            append(record);
+          }
+          return null;
+        }
+        if (job.operation_code === 'filter') {
+          const cell = record[filterColumn]?.trim() ?? '';
+          const value = Number(cell);
+          if (!decimal.test(cell) || !Number.isFinite(value)) {
+            failure = {
+              code: 'INPUT_NUMBER_INVALID',
+              message: 'Filter column must contain a finite decimal number',
+              column: job.parameters.column,
+              record_number: recordNumber,
+            };
+            return null;
+          }
+          if (!matchesFilter(value, job.parameters)) {
+            return null;
+          }
+        }
+        if (job.operation_code !== 'validate') {
+          append(record);
+        }
+        return null;
+      },
     });
   } catch (error) {
     if (!(error instanceof CsvError)) {
@@ -69,56 +140,16 @@ export function processCsv(job: AttemptJobV1, input: Uint8Array): CsvProcessingR
     return invalidCsv('CSV has malformed quotes or inconsistent record widths');
   }
 
-  const [header, ...rows] = records;
-  if (!header || header.includes('') || new Set(header).size !== header.length) {
+  if (recordNumber === 0) {
     return invalidCsv('CSV must have a header with non-empty, unique column names');
   }
-
-  const missingColumn = requiredColumns(job).find((column) => !header.includes(column));
-  if (missingColumn !== undefined) {
-    return {
-      outcome: 'FAILED',
-      error: { code: 'INPUT_COLUMN_MISSING', message: 'Required column is missing', column: missingColumn },
-    };
+  if (failure) {
+    return { outcome: 'FAILED', error: failure };
   }
-
   if (job.operation_code === 'validate') {
     return { outcome: 'SUCCEEDED', content: input };
   }
-  if (job.operation_code === 'export') {
-    return encodeCsv(job, records);
-  }
-  if (job.operation_code === 'transform') {
-    const { source, target } = job.parameters;
-    if (header.includes(target)) {
-      return {
-        outcome: 'FAILED',
-        error: { code: 'INPUT_COLUMN_CONFLICT', message: 'Target column already exists', column: target },
-      };
-    }
-    return encodeCsv(job, [header.map((column) => (column === source ? target : column)), ...rows]);
-  }
 
-  const columnIndex = header.indexOf(job.parameters.column);
-  const output = [header];
-  for (const [index, row] of rows.entries()) {
-    const cell = row[columnIndex]?.trim() ?? '';
-    const value = Number(cell);
-    if (!decimal.test(cell) || !Number.isFinite(value)) {
-      return {
-        outcome: 'FAILED',
-        error: {
-          code: 'INPUT_NUMBER_INVALID',
-          message: 'Filter column must contain a finite decimal number',
-          column: job.parameters.column,
-          record_number: index + 2,
-        },
-      };
-    }
-    if (matchesFilter(value, job.parameters)) {
-      output.push(row);
-    }
-  }
-
-  return encodeCsv(job, output);
+  flushBatch();
+  return { outcome: 'SUCCEEDED', content: Buffer.concat(chunks) };
 }

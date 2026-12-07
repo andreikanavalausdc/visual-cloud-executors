@@ -232,6 +232,31 @@ await test('the executor rejects malformed UTF-8, quotes, headers, and record wi
   }
 });
 
+await test('Validate accepts a 10 MiB CSV with millions of short rows and preserves its bytes', async () => {
+  const header = 'price\n';
+  const csv = Buffer.from(header + '1\n'.repeat((10 * 1024 * 1024 - header.length) / 2));
+  assert.equal(csv.byteLength, 10 * 1024 * 1024);
+  const { files, outputs } = inMemoryFiles(csv);
+  const result = await executeCsvAttempt(validateJob, files);
+  assert.equal(result.outcome, 'SUCCEEDED');
+  assert.deepEqual(outputs, [csv]);
+});
+
+await test('Filter preserves CSV across batches and discards buffered output on a late invalid row', async () => {
+  const row = '"cöl,umn",15\n';
+  const csv = 'item,price\n' + row.repeat(5_000) + 'B,20\n';
+  const { files, outputs } = inMemoryFiles(csv);
+  assert.equal((await executeCsvAttempt(filterJob, files)).outcome, 'SUCCEEDED');
+  assert.deepEqual(outputs, [Buffer.from(csv)]);
+
+  const invalid = inMemoryFiles(csv + 'C,bad\n');
+  const result = await executeCsvAttempt(filterJob, invalid.files);
+  assert.equal(result.outcome, 'FAILED');
+  assert.equal(result.error.code, 'INPUT_NUMBER_INVALID');
+  assert.equal(result.error.record_number, 5_003);
+  assert.deepEqual(invalid.outputs, []);
+});
+
 await test('Filter diagnoses a bad numeric cell after a valid match without publishing a partial CSV', async () => {
   for (const cell of ['', '0x10', '1e999', '"1,5"']) {
     const { files, outputs } = inMemoryFiles('item,price\nB,15\nC,' + cell + '\n');
