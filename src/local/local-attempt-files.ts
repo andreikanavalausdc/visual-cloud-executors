@@ -1,9 +1,9 @@
 import { link, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import type { UploadReferenceV1 } from './attempt-contract';
-import { uploadReferenceV1Schema } from './attempt-contract';
-import type { AttemptFiles } from './execute-csv-attempt';
+import { uploadReferenceV1Schema } from '../contracts/schemas/upload-reference-v1.schema';
+import type { UploadReferenceV1 } from '../contracts/types/upload-reference-v1.type';
+import type { AttemptFiles } from '../interfaces/attempt-files.interface';
 
 export class LocalAttemptFiles implements AttemptFiles {
   private readonly fixturePaths: ReadonlyMap<string, string>;
@@ -22,11 +22,13 @@ export class LocalAttemptFiles implements AttemptFiles {
 
   readInput(input: UploadReferenceV1): Promise<Uint8Array> {
     const id = uploadReferenceV1Schema.parse(input).upload_id.toLowerCase();
+
     return readFile(this.fixturePaths.get(id) ?? join(this.outputDirectory, id + '.csv'));
   }
 
   async registerOutput(attemptId: string, content: Uint8Array): Promise<UploadReferenceV1> {
     const output = uploadReferenceV1Schema.parse({ upload_id: attemptId.toLowerCase() });
+
     if (this.fixturePaths.has(output.upload_id)) {
       throw new Error('Attempt output ID conflicts with an input fixture');
     }
@@ -35,8 +37,10 @@ export class LocalAttemptFiles implements AttemptFiles {
     const stagingDirectory = await mkdtemp(join(this.outputDirectory, '.pending-'));
     const stagedCsv = join(stagingDirectory, 'output.csv');
     const registeredCsv = join(this.outputDirectory, output.upload_id + '.csv');
+
     try {
       await writeFile(stagedCsv, content);
+
       try {
         // Publish the complete file without replacing an earlier result from the same attempt.
         await link(stagedCsv, registeredCsv);
@@ -44,6 +48,7 @@ export class LocalAttemptFiles implements AttemptFiles {
         if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
           throw error;
         }
+
         if (Buffer.compare(await readFile(registeredCsv), content) !== 0) {
           throw new Error('Attempt already has a different registered output', { cause: error });
         }
@@ -52,6 +57,7 @@ export class LocalAttemptFiles implements AttemptFiles {
       await rm(stagedCsv, { force: true });
       await rmdir(stagingDirectory);
     }
+
     return output;
   }
 }

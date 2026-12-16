@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rmdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -10,33 +9,8 @@ import { ZodError } from 'zod';
 
 import type { AttemptFiles, AttemptJobV1 } from '../src/index.js';
 import executors from '../src/index.js';
-import adapter from '../src/local-adapter.js';
 
 const { attemptResultV1Schema, executeCsvAttempt, LocalAttemptFiles } = executors;
-
-await test('local adapter distinguishes invalid jobs from requests over its dispatch limit', async (t) => {
-  const token = randomBytes(32).toString('base64url');
-  const server = adapter.createLocalAdapter(
-    adapter.adapterEnvironment.parse({
-      LOCAL_EXECUTOR_TOKEN: token,
-      UPLOADS_INTERNAL_TOKEN: token,
-    }),
-  );
-  t.after(() => new Promise<void>((done) => server.close(() => done())));
-  await new Promise<void>((ready, reject) => server.once('error', reject).listen(0, '127.0.0.1', ready));
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
-  const url = 'http://127.0.0.1:' + address.port + '/internal/v1/attempts';
-
-  for (const [body, expected] of [
-    ['{}', 400],
-    [' '.repeat(257 * 1024 + 1), 413],
-  ] satisfies [string, number][]) {
-    const response = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body });
-    await response.body?.cancel();
-    assert.equal(response.status, expected);
-  }
-});
 
 const fixtureId = '40000000-0000-4000-8000-000000000001';
 const validateId = '50000000-0000-4000-8000-000000000001';
@@ -319,4 +293,13 @@ await test('parallel local registration reuses the same reference and rejects co
   await assert.rejects(files.registerOutput(attempt, new Uint8Array([0])), /different registered output/);
   assert.deepEqual(await files.readInput(first), content);
   assert.deepEqual((await readdir(directory)).sort(), [validateId + '.csv', filterId + '.csv', attempt + '.csv']);
+});
+
+await test('a later CSV syntax error takes precedence over an invalid number', async () => {
+  const { files, outputs } = inMemoryFiles('item,price\nA,bad\nB,15,extra\n');
+  const result = await executeCsvAttempt(filterJob, files);
+
+  assert.equal(result.outcome, 'FAILED');
+  assert.equal(result.error.code, 'INPUT_CSV_INVALID');
+  assert.deepEqual(outputs, []);
 });

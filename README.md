@@ -1,41 +1,50 @@
-# visual-cloud-executors
+# Visual Cloud Executors
 
-CSV processors for Visual Cloud Platform. This repository owns the shared processing code and its Worker, Lambda, and Fargate entry points.
+Runs dispatches a CSV attempt to the local HTTP adapter, Lambda, an SQS Worker, or Fargate. Each uses the
+same [execution flow](src/execute-csv-attempt.ts) and registers successful output before reporting the result.
 
-For Lambda, the persistent SQS Worker, and one-off Fargate tasks, use the
-[AWS deployment and acceptance runbook](infra/README.md). The AWS and local adapters use the same CSV operations.
+| Module                            | Responsibility                                                                           |
+| --------------------------------- | ---------------------------------------------------------------------------------------- |
+| [Contracts](src/contracts/)       | Version 1 job, result, dispatch and upload reference schemas                             |
+| [CSV](src/csv/)                   | Validate, Filter, Transform and Export                                                   |
+| [Local](src/local/)               | Fixture storage and request parsing for the [loopback adapter](src/local-adapter.ts)     |
+| [Uploads](src/uploads/)           | Read inputs and register CSV outputs over HTTP                                           |
+| [AWS](src/aws/)                   | Claim attempts from Runs, process queue messages, send callbacks and report measurements |
+| [Infrastructure](infra/README.md) | Package Lambda and ECS releases, deploy the stack and verify each runtime                |
 
-## Local checks
+## Run with fixtures
 
-Use Node.js 24 or later. Run these commands from the repository root.
+Use Node.js 24 or later. Run these commands from the repository root. Tests use local files and test doubles for AWS.
 
 ```sh
 npm ci
-npm run typecheck
-npm run lint
 npm run format:check
-npm run build
+npm run lint
+npm run typecheck
 npm test
 ```
 
-Run `npm run format` to apply Prettier formatting. The build compiles `src/` to `dist/`. Use `*.types.test.ts` for
-type tests with documented `@ts-expect-error` directives.
+The [fixture](test/fixtures/input-valid.csv) goes through Validate → Filter → Transform → Export.
+The test requires `price`, keeps values above 10, renames the column to `amount` and expects this CSV.
 
-## Run a CSV attempt locally
+```csv
+item,amount
+B,15
+C,25
+```
 
-`executeCsvAttempt(payload, files)` validates a version 1 job, reads its input through `AttemptFiles`, and returns a
-version 1 result after processing. `LocalAttemptFiles` resolves input upload IDs to fixture paths and registers
-successful outputs in a local directory. A registered output can be passed as the input of another attempt.
+## Run with the backend
 
-`npm test` runs Validate → Filter → Transform → Export with local files. It checks the header-only result, missing or
-conflicting column names, numeric parsing, and both export delimiters.
+Copy [`.env.example`](.env.example) to `.env.local`. Match `LOCAL_EXECUTOR_TOKEN` to Runs and
+`UPLOADS_INTERNAL_TOKEN` to Uploads. Set `UPLOADS_ORIGIN` to the Uploads loopback origin.
+In Runs, set `LOCAL_EXECUTOR_ORIGIN` to the adapter address, by default `http://127.0.0.1:3005`.
 
-## Run the loopback adapter
+```sh
+npm run build
+npm run start:local
+```
 
-Copy [`.env.example`](.env.example) to `.env.local`. Use the same `LOCAL_EXECUTOR_TOKEN` as Runs and the same
-`UPLOADS_INTERNAL_TOKEN` as Uploads. Run `npm run build` and `npm run start:local`. The adapter listens on
-`127.0.0.1:3005` by default, accepts jobs from Runs, and registers the generated CSV with Uploads before returning
-the attempt result.
-
-The adapter accepts dispatch requests up to 257 KiB. This covers Workflows' 256 KiB graph request plus the dispatch
-envelope. It returns HTTP 413 for a larger body and HTTP 400 for malformed or unsupported jobs.
+The adapter accepts `POST /internal/v1/attempts` from Runs. It returns HTTP 400 for invalid jobs, 413 for bodies
+over 257 KiB and 503 for temporary delivery failures. File errors return a version 1 `FAILED` result.
+See the [Runs guide](https://github.com/andreikanavalausdc/visual-cloud-backend/blob/main/docs/runs.md)
+for submitting a workflow and the [AWS runbook](infra/README.md#measurement-collection) for measurement recovery.

@@ -13,7 +13,7 @@
     "format:check": "prettier --check .",
     "build": "tsc --project tsconfig.build.json",
     "start:local": "node --env-file=.env.local dist/local-main.js",
-    "test": "tsc --project tsconfig.test.json && node dist/tests/test/csv-attempt.test.mjs"
+    "test": "tsc --project tsconfig.test.json && node --test \"dist/tests/test/*.test.mjs\""
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

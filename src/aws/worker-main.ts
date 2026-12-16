@@ -1,11 +1,10 @@
 import { setTimeout as wait } from 'node:timers/promises';
 
-import { DeleteMessageCommand, ReceiveMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
-import { z } from 'zod';
+import { ReceiveMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
 
-import { awsAttemptEnvironment, executeAwsAttempt } from './aws-attempt';
-
-const workerEnvironment = awsAttemptEnvironment.extend({ AWS_ATTEMPT_QUEUE_URL: z.url({ protocol: /^https$/ }) });
+import { pollTimeoutMs, pollWaitSeconds, workerRetryDelayMs } from './constants/aws.constants';
+import { workerEnvironment } from './contracts/schemas/worker-environment.schema';
+import { processWorkerMessage } from './process-worker-message';
 
 async function main(): Promise<void> {
   const settings = workerEnvironment.parse(process.env);
@@ -13,6 +12,7 @@ async function main(): Promise<void> {
   const client = new SQSClient({});
   const shutdown = new AbortController();
   const stop = (): void => shutdown.abort();
+
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
 
@@ -20,23 +20,17 @@ async function main(): Promise<void> {
     while (!shutdown.signal.aborted) {
       try {
         const { Messages: messages = [] } = await client.send(
-          new ReceiveMessageCommand({ QueueUrl: queueUrl, MaxNumberOfMessages: 1, WaitTimeSeconds: 20 }),
-          { abortSignal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(25_000)]) },
+          new ReceiveMessageCommand({ QueueUrl: queueUrl, MaxNumberOfMessages: 1, WaitTimeSeconds: pollWaitSeconds }),
+          { abortSignal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(pollTimeoutMs)]) },
         );
+
         for (const message of messages) {
-          if (!message.Body || !message.ReceiptHandle) {
-            continue;
-          }
-          const payload: unknown = JSON.parse(message.Body);
-          await executeAwsAttempt(settings, 'WORKER', payload);
-          await client.send(new DeleteMessageCommand({ QueueUrl: queueUrl, ReceiptHandle: message.ReceiptHandle }), {
-            abortSignal: AbortSignal.timeout(4500),
-          });
+          await processWorkerMessage(client, settings, message);
         }
       } catch {
         if (!shutdown.signal.aborted) {
           console.error('Worker attempt delivery failed');
-          await wait(1000);
+          await wait(workerRetryDelayMs);
         }
       }
     }

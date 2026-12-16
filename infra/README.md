@@ -30,10 +30,9 @@ and `RELEASE` before running these commands.
 
 ```bash
 npm ci
-npm run build
 stage=$(mktemp -d)
+npm run build -- --outDir "$stage/dist"
 cp package.json package-lock.json "$stage/"
-cp -r dist "$stage/"
 npm ci --omit=dev --prefix "$stage"
 (cd "$stage" && zip -qr lambda.zip dist node_modules package.json)
 aws s3 cp "$stage/lambda.zip" "s3://$BUCKET/be-08/$RELEASE/lambda.zip"
@@ -92,8 +91,8 @@ Executors send processing duration and CPU observations after a claimed attempt 
 `attempt_measurement` log entry for recovery. The Step Functions callback and the measurement request run
 concurrently. The executor cancels a measurement request still in flight when the callback settles,
 so a slow Runs endpoint cannot delay callback delivery or executor exit.
-Use the [Runs importer](../../visual-cloud-backend/README.md#measurements-and-modeled-cost) to fill gaps or record
-provider fields.
+Use the [Runs importer](https://github.com/andreikanavalausdc/visual-cloud-backend/blob/main/docs/runs.md#measurements-and-modeled-cost)
+to fill gaps or record provider fields.
 
 - Lambda logs `attempt_claimed` with the attempt UUID and Lambda request ID. Use the same invocation's
   CloudWatch REPORT for billed duration. Import peak memory only when the observation can be attributed to the
