@@ -1,6 +1,6 @@
 # BE-08 AWS deployment and acceptance
 
-Runs starts one Step Functions Standard execution per CSV attempt. Selection chooses the execution environment
+Runs starts one Step Functions Standard execution per CSV or image attempt. Selection chooses the execution environment
 for each block. Lambda receives the attempt ID and callback token, a persistent Worker polls the encrypted SQS
 queue, and Fargate starts one task for its assigned block. The Worker runs as an ECS service and reuses a single
 process across messages. The file stays in Uploads and the immutable job is fetched from Runs.
@@ -10,6 +10,12 @@ execution in charge. The executor registers the output before sending its callba
 registered output when the callback or the registration response is lost. If the executor stops before
 registering the result, the AWS task reaches its failure path or timeout. Runs then marks the block failed
 and skips its successors. A new run can be submitted with a new request key.
+
+## BE-12 packaging
+
+Use one executor revision for all three transports. Build both the Lambda ZIP and the container for Linux x86-64 with glibc and Node.js 24. Keep npm optional dependencies enabled. The ZIP must contain the Linux x64 sharp binding and libvips under node_modules/@img. Verify that the unpacked handler loads with test settings and that sharp can encode a JPEG. Never copy a Windows node_modules directory into the archive.
+
+Deploy image-aware Uploads, Workflows, Runs and all executors together before activating the profile with AWS_ENABLE_IMAGES=true. Existing CSV releases retain their activation default. Exercise both outputs on all three routes before starting calibration. Keep previous artifact digests and evidence separate.
 
 ## Deployment
 
@@ -33,7 +39,7 @@ npm ci
 stage=$(mktemp -d)
 npm run build -- --outDir "$stage/dist"
 cp package.json package-lock.json "$stage/"
-npm ci --omit=dev --prefix "$stage"
+npm ci --omit=dev --include=optional --prefix "$stage"
 (cd "$stage" && zip -qr lambda.zip dist node_modules package.json)
 aws s3 cp "$stage/lambda.zip" "s3://$BUCKET/be-08/$RELEASE/lambda.zip"
 aws s3 cp infra/attempts.asl.json "s3://$BUCKET/be-08/$RELEASE/attempts.asl.json"

@@ -1,7 +1,7 @@
 import type { AttemptJobV1 } from '../contracts/types/attempt-job-v1.type';
 import type { CsvOperation } from '../csv/contracts/types/csv-operation.type';
 
-export function mapAttemptJobToCsvOperation(job: AttemptJobV1): CsvOperation {
+export function mapAttemptJobToCsvOperation(job: Extract<AttemptJobV1, { input_kind: 'CSV' }>): CsvOperation {
   const inputDelimiter = job.input_delimiter ?? ',';
 
   switch (job.operation_code) {

@@ -1,6 +1,6 @@
 import type { AttemptDispatch } from './contracts/types/attempt-dispatch.type';
 import type { AttemptResultV1 } from './contracts/types/attempt-result-v1.type';
-import { executeCsvAttempt } from './execute-csv-attempt';
+import { executeAttempt } from './execute-attempt';
 import type { UploadsConfig } from './uploads/contracts/uploads-config.interface';
 import { FileTransferRejected } from './uploads/exceptions/file-transfer-rejected.exception';
 import { mapFileTransferRejectedToAttemptResultV1 } from './uploads/helpers/map-file-transfer-rejected-to-attempt-result-v1.helper';
@@ -14,7 +14,7 @@ export async function executeWithUploads(
   const files = new HttpAttemptFiles(config, dispatch.owner_id);
 
   try {
-    return await executeCsvAttempt(dispatch.job, files, observeCpuUsage);
+    return await executeAttempt(dispatch.job, files, observeCpuUsage);
   } catch (error) {
     if (!(error instanceof FileTransferRejected)) {
       throw error;
