@@ -1,7 +1,6 @@
 import { uploadReferenceV1Schema } from '../contracts/schemas/upload-reference-v1.schema';
 import type { UploadReferenceV1 } from '../contracts/types/upload-reference-v1.type';
-import type { CsvDelimiter } from '../csv/contracts/types/csv-delimiter.type';
-import type { AttemptFiles } from '../interfaces/attempt-files.interface';
+import type { AttemptFiles, OutputFormat } from '../interfaces/attempt-files.interface';
 import { maxOutputBytes, readInputTimeoutMs, registerOutputTimeoutMs } from './constants/uploads.constants';
 import type { UploadsConfig } from './contracts/uploads-config.interface';
 import { FileTransferRejected } from './exceptions/file-transfer-rejected.exception';
@@ -39,20 +38,26 @@ export class HttpAttemptFiles implements AttemptFiles {
     return new Uint8Array(await response.arrayBuffer());
   }
 
-  async registerOutput(
-    attemptId: string,
-    content: Uint8Array,
-    delimiter: CsvDelimiter = ',',
-  ): Promise<UploadReferenceV1> {
+  async registerOutput(attemptId: string, content: Uint8Array, format: OutputFormat = ','): Promise<UploadReferenceV1> {
     if (content.byteLength > maxOutputBytes) {
-      throw new FileTransferRejected('OUTPUT_INVALID', 'CSV output exceeds 10 MiB');
+      throw new FileTransferRejected('OUTPUT_INVALID', 'File output exceeds 10 MiB');
     }
 
     const body = new FormData();
 
     body.set('owner_id', this.ownerId);
-    body.set('delimiter', delimiter);
-    body.set('file', new Blob([Buffer.from(content)], { type: 'text/csv' }), 'output.csv');
+    if (format === 'JPEG' || format === 'PNG') {
+      body.set('image_format', format);
+      const jpeg = format === 'JPEG';
+      body.set(
+        'file',
+        new Blob([Buffer.from(content)], { type: jpeg ? 'image/jpeg' : 'image/png' }),
+        jpeg ? 'output.jpg' : 'output.png',
+      );
+    } else {
+      body.set('delimiter', format);
+      body.set('file', new Blob([Buffer.from(content)], { type: 'text/csv' }), 'output.csv');
+    }
 
     const response = await fetch(`${this.baseUrl}/attempts/${attemptId}/output`, {
       method: 'POST',
@@ -65,8 +70,8 @@ export class HttpAttemptFiles implements AttemptFiles {
     if (!response.ok) {
       await response.body?.cancel();
 
-      if (response.status === 413 || response.status === 422) {
-        throw new FileTransferRejected('OUTPUT_INVALID', 'CSV output was rejected by Uploads');
+      if (response.status === 413 || response.status === 415 || response.status === 422) {
+        throw new FileTransferRejected('OUTPUT_INVALID', 'File output was rejected by Uploads');
       }
 
       throw new Error('Attempt output could not be registered');

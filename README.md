@@ -1,16 +1,21 @@
 # Visual Cloud Executors
 
-Runs dispatches a CSV attempt to the local HTTP adapter, Lambda, an SQS Worker, or Fargate. Each uses the
-same [execution flow](src/execute-csv-attempt.ts) and registers successful output before reporting the result.
+Runs dispatches a CSV or IMAGE attempt to the local HTTP adapter, Lambda, an SQS Worker, or Fargate. Each uses the
+same [execution flow](src/execute-attempt.ts) and registers successful output before reporting the result.
+
+Image jobs use sharp on Node.js 24. Install optional native packages for the target platform. Static JPEG and PNG inputs must fit 10 MiB and 20,000,000 pixels. Resize applies EXIF orientation, fits without enlargement or cropping and produces PNG. Export supports PNG and JPEG (quality 1–100, white matte). Outputs are sRGB without source metadata and pass the same size limits. Resize rounds half pixels up and keeps each side at least one pixel. JPEG export rejects sides over 65,500 pixels with OUTPUT_INVALID. Static PNG inputs must end with IEND, with valid chunk lengths and CRCs throughout.
 
 | Module                            | Responsibility                                                                           |
 | --------------------------------- | ---------------------------------------------------------------------------------------- |
 | [Contracts](src/contracts/)       | Version 1 job, result, dispatch and upload reference schemas                             |
+| [Images](src/image/)              | Resize and Export                                                                        |
 | [CSV](src/csv/)                   | Validate, Filter, Transform and Export                                                   |
 | [Local](src/local/)               | Fixture storage and request parsing for the [loopback adapter](src/local-adapter.ts)     |
-| [Uploads](src/uploads/)           | Read inputs and register CSV outputs over HTTP                                           |
+| [Uploads](src/uploads/)           | Read inputs and register typed outputs over HTTP                                         |
 | [AWS](src/aws/)                   | Claim attempts from Runs, process queue messages, send callbacks and report measurements |
 | [Infrastructure](infra/README.md) | Package Lambda and ECS releases, deploy the stack and verify each runtime                |
+
+Standalone LocalAttemptFiles publishes one .output record per attempt ID and still reads legacy .csv and .image files. Its output directory belongs to a single executor version.
 
 ## Run with fixtures
 

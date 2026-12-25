@@ -292,7 +292,11 @@ await test('parallel local registration reuses the same reference and rejects co
   assert.deepEqual(first, second);
   await assert.rejects(files.registerOutput(attempt, new Uint8Array([0])), /different registered output/);
   assert.deepEqual(await files.readInput(first), content);
-  assert.deepEqual((await readdir(directory)).sort(), [validateId + '.csv', filterId + '.csv', attempt + '.csv']);
+  assert.deepEqual((await readdir(directory)).sort(), [
+    validateId + '.output',
+    filterId + '.output',
+    attempt + '.output',
+  ]);
 });
 
 await test('a later CSV syntax error takes precedence over an invalid number', async () => {

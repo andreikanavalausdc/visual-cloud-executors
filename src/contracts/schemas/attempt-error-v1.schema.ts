@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const attemptErrorV1Schema = z.discriminatedUnion('code', [
+  z.strictObject({ code: z.literal('INPUT_IMAGE_INVALID'), message: z.string().min(1) }),
   z.strictObject({
     code: z.literal('INPUT_CSV_INVALID'),
     message: z.string().min(1),
