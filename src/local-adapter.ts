@@ -32,7 +32,7 @@ export function createLocalAdapter(config: AdapterEnvironment): Server {
       return;
     }
 
-    const result = await executeWithUploads(config, dispatchRequest.payload);
+    const result = await executeWithUploads({ ...config, environment: 'LOCAL' }, dispatchRequest.payload);
 
     response
       .writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })

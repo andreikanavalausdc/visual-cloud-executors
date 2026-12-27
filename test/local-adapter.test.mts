@@ -20,13 +20,14 @@ async function listen(t: TestContext, server: Server): Promise<string> {
   return 'http://127.0.0.1:' + address.port;
 }
 
-async function startAdapter(t: TestContext, uploadsOrigin?: string) {
+async function startAdapter(t: TestContext, uploadsOrigin?: string, runsOrigin?: string) {
   const token = randomBytes(32).toString('base64url');
   const server = adapter.createLocalAdapter(
     adapter.adapterEnvironment.parse({
       LOCAL_EXECUTOR_TOKEN: token,
-      UPLOADS_INTERNAL_TOKEN: token,
+      UPLOADS_INTERNAL_TOKEN: randomBytes(32).toString('base64url'),
       UPLOADS_ORIGIN: uploadsOrigin,
+      RUNS_ORIGIN: runsOrigin,
     }),
   );
   const origin = await listen(t, server);
@@ -42,6 +43,7 @@ await test('local adapter checks route, token, job schema and the 257 KiB bounda
 
   for (const [body, expected] of [
     ['{}', 400],
+    [JSON.stringify({ ...dispatch, cancellation: false }), 400],
     [' '.repeat(257 * 1024), 400],
     [' '.repeat(257 * 1024 + 1), 413],
   ] satisfies [string, number][]) {
@@ -50,6 +52,92 @@ await test('local adapter checks route, token, job schema and the 257 KiB bounda
     await response.body?.cancel();
     assert.equal(response.status, expected);
   }
+});
+
+await test('local Runs origin defaults to loopback and rejects non-local origins', () => {
+  const credentials = { LOCAL_EXECUTOR_TOKEN: 'a'.repeat(43), UPLOADS_INTERNAL_TOKEN: 'b'.repeat(43) };
+  assert.equal(adapter.adapterEnvironment.parse(credentials).RUNS_ORIGIN, 'http://127.0.0.1:3004');
+  assert.equal(
+    adapter.adapterEnvironment.safeParse({ ...credentials, RUNS_ORIGIN: 'http://runs.example.test' }).success,
+    false,
+  );
+});
+
+await test('local CSV checkpoints stop before input, computation or publication and preserve an in-flight output', async (t) => {
+  const events: string[] = [];
+  let stopAt: number | 'publishing' | 'legacy';
+  let checks = 0;
+  let publishing = false;
+  const endpoint = '/internal/v1/attempts/' + dispatch.job.attempt_id;
+  const service = createServer((request, response) => {
+    if (request.url === endpoint + '/cancellation') {
+      events.push('check');
+      checks++;
+      assert.equal(request.method, 'POST');
+      assert.equal(request.headers.authorization, headers.Authorization);
+      let body = '';
+      request.setEncoding('utf8');
+      request.on('data', (chunk: string) => (body += chunk));
+      request.on('end', () => {
+        assert.deepEqual(JSON.parse(body), { environment: 'LOCAL' });
+        response.end(JSON.stringify({ cancel_requested: publishing || checks === stopAt }));
+      });
+    } else if (request.method === 'GET') {
+      events.push('read');
+      response.end(stopAt === 2 ? 'invalid,invalid\n' : 'item,price\nA,5\n');
+    } else {
+      assert.equal(request.url, endpoint + '/output');
+      events.push('write');
+      publishing = true;
+      request.resume();
+      request.on('end', () => response.end(JSON.stringify({ upload_id: dispatch.job.attempt_id })));
+    }
+  });
+  const origin = await listen(t, service);
+  const { url, headers } = await startAdapter(t, origin, origin);
+  for (const [checkpoint, expected] of [
+    [1, ['check']],
+    [2, ['check', 'read', 'check']],
+    [3, ['check', 'read', 'check', 'check']],
+    ['publishing', ['check', 'read', 'check', 'check', 'write']],
+    ['legacy', ['read', 'write']],
+  ] satisfies [typeof stopAt, string[]][]) {
+    stopAt = checkpoint;
+    checks = 0;
+    publishing = false;
+    events.length = 0;
+    const body = JSON.stringify(stopAt === 'legacy' ? dispatch : { ...dispatch, cancellation: true });
+    const response = await fetch(url, { method: 'POST', headers, body });
+    assert.equal(response.status, 200);
+    const result = executors.attemptResultV1Schema.parse(await response.json());
+    assert.deepEqual(events, expected);
+    if (typeof stopAt === 'number') {
+      assert.deepEqual(result, { contract_version: 1, attempt_id: dispatch.job.attempt_id, outcome: 'CANCELLED' });
+    } else {
+      assert.equal(result.outcome, 'SUCCEEDED');
+    }
+  }
+});
+
+await test('local cancellation probe errors return 503 without starting an upload or assuming cancellation', async (t) => {
+  let status = 200;
+  const runs = createServer((request, response) => {
+    request.resume();
+    response.writeHead(status).end(JSON.stringify({ cancel_requested: status === 200 ? 'false' : true }));
+  });
+  let reads = 0;
+  const uploads = createServer((request, response) => {
+    reads++;
+    response.writeHead(500).end();
+  });
+  const { url, headers } = await startAdapter(t, await listen(t, uploads), await listen(t, runs));
+  for (status of [200, 403, 503]) {
+    const body = JSON.stringify({ ...dispatch, cancellation: true });
+    const response = await fetch(url, { method: 'POST', headers, body });
+    assert.equal(response.status, 503);
+    await response.body?.cancel();
+  }
+  assert.equal(reads, 0);
 });
 
 await test('local delivery separates rejected files from transient Uploads errors', async (t) => {

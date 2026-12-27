@@ -53,3 +53,22 @@ The adapter accepts `POST /internal/v1/attempts` from Runs. It returns HTTP 400 
 over 257 KiB and 503 for temporary delivery failures. File errors return a version 1 `FAILED` result.
 See the [Runs guide](https://github.com/andreikanavalausdc/visual-cloud-backend/blob/main/docs/runs.md)
 for submitting a workflow and the [AWS runbook](infra/README.md#measurement-collection) for measurement recovery.
+
+## Cooperative cancellation
+
+Runs opts in per dispatch with a top-level `"cancellation": true` alongside `owner_id` and `job`. Omit this field
+for older deployments. Dispatches without it make no cancellation requests. Deploy updated executors and the
+private Runs route before enabling the field, since older executors reject unfamiliar dispatch fields.
+
+The local adapter uses `RUNS_ORIGIN` (default `http://127.0.0.1:3004`) and the `LOCAL_EXECUTOR_TOKEN` bearer token.
+AWS executors use their existing Runs origin and `AWS_EXECUTOR_TOKEN`. They call
+`POST /internal/v1/attempts/:id/cancellation` with a JSON body containing `environment` set to `LOCAL`, `LAMBDA`,
+`WORKER` or `FARGATE`. The expected response is HTTP 200 with a boolean `cancel_requested`.
+
+Both CSV and image jobs check before reading input, after reading it and before publishing output. A positive
+response ends the attempt with `{"contract_version":1,"attempt_id":"…","outcome":"CANCELLED"}`. Each check has a
+two-second timeout. A transport error or invalid response stops the attempt at that point and follows the usual
+delivery error path (local HTTP 503 or AWS task failure).
+
+Processing already in progress can finish before the next check. Once the final check allows publication, the
+executor waits for the upload and reports its actual outcome. Runs can recover a committed output by attempt ID.

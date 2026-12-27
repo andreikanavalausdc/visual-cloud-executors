@@ -10,6 +10,7 @@ const loopbackOrigin = z.url().refine((value) => {
 export const adapterEnvironment = z.object({
   LOCAL_EXECUTOR_PORT: z.coerce.number().int().min(1).max(65535).default(3005),
   LOCAL_EXECUTOR_TOKEN: serviceTokenSchema,
+  RUNS_ORIGIN: loopbackOrigin.default('http://127.0.0.1:3004'),
   UPLOADS_ORIGIN: loopbackOrigin.default('http://127.0.0.1:3003'),
   UPLOADS_INTERNAL_TOKEN: serviceTokenSchema,
 });
