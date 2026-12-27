@@ -11,6 +11,17 @@ registered output when the callback or the registration response is lost. If the
 registering the result, the AWS task reaches its failure path or timeout. Runs then marks the block failed
 and skips its successors. A new run can be submitted with a new request key.
 
+For [cooperative cancellation](../README.md#cooperative-cancellation), route the private
+`POST /internal/v1/attempts/:id/cancellation` endpoint through the Runs proxy alongside claim and measurements.
+Deploy the updated Lambda and both ECS workloads before enabling cancellation in Runs. A confirmed stop uses
+`SendTaskSuccess` with the `CANCELLED` attempt result. The existing callback state machine and task permissions
+support this result. The executor continues reporting measurements for attempts stopped after a claim.
+
+The private proxy must preserve the `X-Attempt-Cancelled: true` response header on HTTP 204 from
+`POST /internal/v1/attempts/:id/claim`. Runs sends it when cancellation prevented a compute claim.
+The executor then closes the waiting task with `CANCELLED` immediately, without reading files or recording
+measurements. A plain 204 still leaves the callback to the original runtime on duplicate delivery.
+
 ## BE-12 packaging
 
 Use one executor revision for all three transports. Build both the Lambda ZIP and the container for Linux x86-64 with glibc and Node.js 24. Keep npm optional dependencies enabled. The ZIP must contain the Linux x64 sharp binding and libvips under node_modules/@img. Verify that the unpacked handler loads with test settings and that sharp can encode a JPEG. Never copy a Windows node_modules directory into the archive.

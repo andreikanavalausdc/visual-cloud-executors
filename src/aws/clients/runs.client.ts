@@ -18,7 +18,7 @@ export class RunsClient {
     const response = await this.post(attemptId, 'claim', { environment }, AbortSignal.timeout(claimTimeoutMs));
 
     if (response.status === 204) {
-      return { claimed: false };
+      return { claimed: false, cancelled: response.headers.get('X-Attempt-Cancelled') === 'true' };
     }
 
     if (!response.ok) {

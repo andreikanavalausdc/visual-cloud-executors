@@ -26,6 +26,10 @@ export async function executeAwsAttempt(
   const claim = await runs.claim(attemptId, environment);
 
   if (!claim.claimed) {
+    // A plain 204 can be a duplicate delivery. Only the original runtime owns its callback.
+    if (claim.cancelled) {
+      await task.complete({ contract_version: 1, attempt_id: attemptId, outcome: 'CANCELLED' });
+    }
     return;
   }
 
@@ -37,7 +41,9 @@ export async function executeAwsAttempt(
 
   if (dispatch) {
     // Runs can recover a committed output if the registration response was lost.
-    result = await telemetry.measure((observe) => executeWithUploads(settings, dispatch, observe)).catch(() => null);
+    result = await telemetry
+      .measure((observe) => executeWithUploads({ ...settings, environment }, dispatch, observe))
+      .catch(() => null);
   }
 
   await telemetry.reportDuring(task.complete(result), runs);
